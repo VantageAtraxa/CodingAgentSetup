@@ -1,0 +1,40 @@
+name: Smoke
+
+on:
+  push:
+    tags:
+      - 'ci-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax checks
+        shell: pwsh
+        run: |
+          pwsh -NoLogo -NoProfile -File tests/Test-Setup.ps1
+
+      - name: Run Windows setup
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          ./setup-windows.ps1 -Agent Both -NonInteractive
+
+      - name: Verify Windows configured behavior
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          ./verify-windows.ps1
+
+      - name: Run Windows behavior smoke
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          ./tests/Smoke-Windows.ps1

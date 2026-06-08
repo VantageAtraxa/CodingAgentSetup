@@ -1,0 +1,718 @@
+# Coding Agents Windows Setup
+# Interactive Windows bootstrap for shared coding-agent rules and shell ergonomics.
+#
+# Usage:
+#   .\setup-windows.ps1
+#   .\setup-windows.ps1 -Agent Both -Yes
+#   .\setup-windows.ps1 -Agent Codex -NonInteractive
+
+param(
+    [ValidateSet('Prompt', 'Codex', 'Claude', 'Both', 'None')]
+    [string]$Agent = 'Prompt',
+    [switch]$Yes,
+    [switch]$NonInteractive,
+    [switch]$SkipTools,
+    [switch]$SkipProfile
+)
+
+$ErrorActionPreference = 'Stop'
+$ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$SetupState = [ordered]@{
+    GeneratedAt = (Get-Date).ToString('o')
+    Agent = $null
+    SkipTools = [bool]$SkipTools
+    SkipProfile = [bool]$SkipProfile
+    SelectedCommands = @()
+    SelectedFeatures = @()
+    ProfileSelected = $false
+    UnixAliasesSelected = $false
+    ExecutionPolicy = $null
+    DefaultPowerShell = $null
+}
+
+function Test-Command {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Test-RtkCommand {
+    param([Parameter(Mandatory = $true)][string]$Command)
+
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $versionOutput = & $Command --version 2>&1
+        if ($LASTEXITCODE -ne 0) { return $false }
+
+        $helpOutput = & $Command --help 2>&1
+        if ($LASTEXITCODE -ne 0) { return $false }
+
+        $probeText = (@($versionOutput) + @($helpOutput)) -join "`n"
+        return (($probeText -match '(?m)^rtk\s+\d') -and ($probeText -like '*token-optimized output*'))
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+}
+
+function Confirm-Step {
+    param(
+        [Parameter(Mandatory = $true)][string]$Prompt,
+        [bool]$Default = $true
+    )
+
+    if ($Yes) { return $true }
+    if ($NonInteractive) { return $Default }
+
+    $suffix = if ($Default) { '[Y/n]' } else { '[y/N]' }
+    $answer = Read-Host "$Prompt $suffix"
+    if ([string]::IsNullOrWhiteSpace($answer)) { return $Default }
+    return $answer.Trim().ToLowerInvariant().StartsWith('y')
+}
+
+function Add-SelectedCommand {
+    param([Parameter(Mandatory = $true)][string[]]$Name)
+    $SetupState.SelectedCommands = @($SetupState.SelectedCommands + $Name | Select-Object -Unique)
+}
+
+function Add-SelectedFeature {
+    param([Parameter(Mandatory = $true)][string[]]$Name)
+    $SetupState.SelectedFeatures = @($SetupState.SelectedFeatures + $Name | Select-Object -Unique)
+}
+
+function Write-SetupState {
+    $stateDir = Join-Path $HOME '.CodingAgentSetup'
+    $statePath = Join-Path $stateDir 'windows-selection.json'
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+    $backup = Backup-Path $statePath
+    if ($backup) { Write-Host "Backed up $statePath -> $backup" }
+    $SetupState.GeneratedAt = (Get-Date).ToString('o')
+    $SetupState | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $statePath -Encoding UTF8
+    Write-Host "Wrote $statePath"
+}
+
+function Select-AgentTarget {
+    if ($Agent -ne 'Prompt') { return $Agent }
+    if ($NonInteractive) { return 'Both' }
+
+    Write-Host 'Which coding agent should be configured?'
+    Write-Host '  1. Codex'
+    Write-Host '  2. Claude Code'
+    Write-Host '  3. Both'
+    Write-Host '  4. Shared tooling only'
+    $answer = Read-Host 'Select [1-4] (default: 3)'
+    switch ($answer.Trim()) {
+        '1' { return 'Codex' }
+        '2' { return 'Claude' }
+        '4' { return 'None' }
+        default { return 'Both' }
+    }
+}
+
+function Add-SessionPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    if (($env:Path -split ';') -notcontains $Path) {
+        $env:Path += ";$Path"
+    }
+    if ($env:GITHUB_PATH) {
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $Path
+    }
+}
+
+function Set-TextFileLf {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Text
+    )
+    $normalized = ($Text -replace "`r`n", "`n").TrimEnd() + "`n"
+    [System.IO.File]::WriteAllText($Path, $normalized, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Backup-Path {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+
+    $backupRoot = Join-Path $HOME ('.coding-agents-backup-' + (Get-Date -Format 'yyyyMMddHHmmss'))
+    New-Item -ItemType Directory -Force -Path $backupRoot | Out-Null
+    $dest = Join-Path $backupRoot ((Split-Path -Leaf (Split-Path -Parent $Path)) + '-' + (Split-Path -Leaf $Path))
+    if (Test-Path -LiteralPath $dest) {
+        $dest = $dest + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    }
+    Copy-Item -LiteralPath $Path -Destination $dest -Recurse -Force
+    return $dest
+}
+
+function Get-RuleText {
+    param([Parameter(Mandatory = $true)][string[]]$Names)
+    $parts = foreach ($name in $Names) {
+        $path = Join-Path $ScriptRoot (Join-Path 'rules' $name)
+        if (-not (Test-Path -LiteralPath $path)) { throw "Missing rule file: $path" }
+        (Get-Content -LiteralPath $path -Raw).Trim()
+    }
+    return ($parts -join "`n`n")
+}
+
+function Write-AgentRules {
+    param([Parameter(Mandatory = $true)][string]$Target)
+
+    $sharedFiles = @('AGENTS.shared.md')
+    if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+        $sharedFiles += 'AGENTS.windows.md'
+    }
+
+    if ($Target -eq 'Codex' -or $Target -eq 'Both') {
+        $codexDir = Join-Path $HOME '.codex'
+        $codexPath = Join-Path $codexDir 'AGENTS.md'
+        New-Item -ItemType Directory -Force -Path $codexDir | Out-Null
+        $backup = Backup-Path $codexPath
+        if ($backup) { Write-Host "Backed up $codexPath -> $backup" }
+        $text = Get-RuleText ($sharedFiles + 'AGENTS.codex.md')
+        Set-TextFileLf -Path $codexPath -Text $text
+        Write-Host "Wrote $codexPath"
+    }
+
+    if ($Target -eq 'Claude' -or $Target -eq 'Both') {
+        $claudeDir = Join-Path $HOME '.claude'
+        $claudePath = Join-Path $claudeDir 'CLAUDE.md'
+        New-Item -ItemType Directory -Force -Path $claudeDir | Out-Null
+        $backup = Backup-Path $claudePath
+        if ($backup) { Write-Host "Backed up $claudePath -> $backup" }
+        $text = Get-RuleText ($sharedFiles + 'CLAUDE.md')
+        Set-TextFileLf -Path $claudePath -Text $text
+        Write-Host "Wrote $claudePath"
+    }
+}
+
+function Install-WinGetPackage {
+    param(
+        [Parameter(Mandatory = $true)][string]$Id,
+        [Parameter(Mandatory = $true)][string]$Command,
+        [string]$DisplayName = $Command
+    )
+
+    if (Test-Command $Command) {
+        Write-Host "Already available: $Command"
+        return
+    }
+    if (-not (Test-Command winget)) {
+        throw "winget is required to install $DisplayName ($Id). Install App Installer from Microsoft Store, then rerun this script."
+    }
+
+    Write-Host "Installing $DisplayName ($Id)"
+    winget install --id $Id -e --accept-package-agreements --accept-source-agreements
+    if ($LASTEXITCODE -ne 0) {
+        throw "winget failed to install $DisplayName ($Id) with exit code $LASTEXITCODE."
+    }
+
+    if (-not (Test-Command $Command)) {
+        $roots = @(
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'),
+            $env:ProgramFiles,
+            ${env:ProgramFiles(x86)}
+        ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+
+        foreach ($root in $roots) {
+            $exe = Get-ChildItem -LiteralPath $root -Recurse -Filter "$Command.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($exe) {
+                Add-SessionPath $exe.DirectoryName
+                break
+            }
+        }
+    }
+}
+
+function Enable-UserPowerShellScripts {
+    $desiredPolicy = 'RemoteSigned'
+    try {
+        $currentPolicy = Get-ExecutionPolicy -Scope CurrentUser
+        if ($currentPolicy -ne $desiredPolicy) {
+            Write-Host "Setting CurrentUser PowerShell execution policy to $desiredPolicy"
+            Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy $desiredPolicy -Force
+        } else {
+            Write-Host "PowerShell CurrentUser execution policy is already $desiredPolicy"
+        }
+        $SetupState.ExecutionPolicy = (Get-ExecutionPolicy -Scope CurrentUser).ToString()
+        Add-SelectedFeature 'powershell-execution-policy'
+    } catch {
+        $SetupState.ExecutionPolicy = 'unconfigured'
+        Write-Warning "Could not set CurrentUser execution policy to $desiredPolicy. Start PowerShell with -ExecutionPolicy Bypass for this setup, then run: Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy $desiredPolicy"
+    }
+}
+
+function Set-WindowsTerminalDefaultPowerShell {
+    param([Parameter(Mandatory = $true)][string]$PwshPath)
+
+    $settingsPaths = @(
+        (Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows Terminal\settings.json')
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
+
+    if (-not $settingsPaths) {
+        Write-Host 'Windows Terminal settings were not found; skipping default terminal profile update.'
+        return $false
+    }
+
+    foreach ($settingsPath in $settingsPaths) {
+        try {
+            $settings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+            $profiles = @()
+            if ($settings.profiles -and $settings.profiles.list) {
+                $profiles = @($settings.profiles.list)
+            } elseif ($settings.profiles -is [array]) {
+                $profiles = @($settings.profiles)
+            }
+
+            $pwshProfile = $profiles |
+                Where-Object {
+                    ($_.commandline -and $_.commandline -like '*pwsh*') -or
+                    ($_.source -eq 'Windows.Terminal.PowershellCore') -or
+                    ($_.name -and $_.name -like '*PowerShell*7*')
+                } |
+                Select-Object -First 1
+
+            if (-not $pwshProfile) {
+                Write-Host "No PowerShell 7 profile found in $settingsPath; Windows Terminal will usually add it after it detects $PwshPath."
+                continue
+            }
+
+            if (-not $pwshProfile.guid) {
+                Write-Host "PowerShell 7 profile in $settingsPath has no guid; skipping default profile update."
+                continue
+            }
+
+            if ($settings.defaultProfile -eq $pwshProfile.guid) {
+                Write-Host "Windows Terminal already defaults to PowerShell 7 in $settingsPath"
+                return $true
+            }
+
+            $backup = Backup-Path $settingsPath
+            if ($backup) { Write-Host "Backed up $settingsPath -> $backup" }
+            if ($settings.PSObject.Properties.Name -contains 'defaultProfile') {
+                $settings.defaultProfile = $pwshProfile.guid
+            } else {
+                $settings | Add-Member -NotePropertyName 'defaultProfile' -NotePropertyValue $pwshProfile.guid
+            }
+            $settings | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
+            Write-Host "Set Windows Terminal default profile to PowerShell 7 in $settingsPath"
+            return $true
+        } catch {
+            Write-Warning "Could not update Windows Terminal default profile in $settingsPath`: $($_.Exception.Message)"
+        }
+    }
+
+    return $false
+}
+
+function Ensure-PowerShell7Default {
+    Add-SelectedCommand 'pwsh'
+    Add-SelectedFeature 'powershell-7'
+
+    if (-not (Test-Command pwsh)) {
+        Install-WinGetPackage -Id 'Microsoft.PowerShell' -Command 'pwsh' -DisplayName 'PowerShell 7'
+    } else {
+        Write-Host 'PowerShell 7 is already available.'
+    }
+
+    $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($pwsh) {
+        $SetupState.DefaultPowerShell = $pwsh.Source
+        Set-WindowsTerminalDefaultPowerShell -PwshPath $pwsh.Source | Out-Null
+    } else {
+        $SetupState.DefaultPowerShell = 'unavailable'
+        Write-Warning 'PowerShell 7 was selected but pwsh is still unavailable in this session.'
+    }
+}
+
+function Install-BunGlobal {
+    param(
+        [Parameter(Mandatory = $true)][string]$Package,
+        [Parameter(Mandatory = $true)][string]$Command,
+        [string]$DisplayName = $Package
+    )
+
+    if (Test-Command $Command) {
+        Write-Host "Already available: $Command"
+        return
+    }
+    if (-not (Test-Command bun)) {
+        Write-Warning "bun is not available; skipping $DisplayName"
+        return
+    }
+
+    Write-Host "Installing $DisplayName with bun"
+    bun install -g $Package
+    Add-SessionPath (Join-Path $HOME '.bun\bin')
+}
+
+function Test-DeveloperMode {
+    try {
+        $value = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name 'AllowDevelopmentWithoutDevLicense' -ErrorAction Stop
+        return ($value -eq 1)
+    } catch {
+        return $false
+    }
+}
+
+function Configure-SkillsLayout {
+    $agentsSkills = Join-Path $HOME '.agents\skills'
+    $claudeSkills = Join-Path $HOME '.claude\skills'
+    $codexSkills = Join-Path $HOME '.codex\skills'
+
+    New-Item -ItemType Directory -Force -Path $agentsSkills | Out-Null
+
+    if (Test-Path -LiteralPath $claudeSkills) {
+        $item = Get-Item -LiteralPath $claudeSkills -Force
+        if ($item.LinkType -eq 'SymbolicLink' -or $item.LinkType -eq 'Junction') {
+            Move-Item -LiteralPath $claudeSkills -Destination ($claudeSkills + '.old-' + (Get-Date -Format 'yyyyMMddHHmmss')) -Force
+        } else {
+            $backup = Backup-Path $claudeSkills
+            if ($backup) { Write-Host "Backed up $claudeSkills -> $backup" }
+            Move-Item -LiteralPath $claudeSkills -Destination ($claudeSkills + '.old-' + (Get-Date -Format 'yyyyMMddHHmmss')) -Force
+        }
+    }
+
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $claudeSkills) | Out-Null
+    try {
+        New-Item -ItemType SymbolicLink -Path $claudeSkills -Target $agentsSkills | Out-Null
+    } catch {
+        $devModeHint = if (Test-DeveloperMode) { 'Developer Mode appears enabled.' } else { 'Developer Mode does not appear enabled.' }
+        Write-Warning "Could not create symlink $claudeSkills -> $agentsSkills. $devModeHint Falling back to a directory junction."
+        New-Item -ItemType Junction -Path $claudeSkills -Target $agentsSkills | Out-Null
+    }
+
+    New-Item -ItemType Directory -Force -Path $codexSkills | Out-Null
+}
+
+function Install-DefaultSkills {
+    if (-not (Test-Command bun)) {
+        Write-Warning 'bun is not available; skipping Agent Skills install.'
+        return
+    }
+
+    Write-Warning 'This downloads and installs Agent Skills from GitHub repositories. Review the repository URLs before continuing on untrusted networks.'
+    
+    
+}
+
+
+
+function Install-Rtk {
+    if (Test-Command rtk) {
+        if (Test-RtkCommand 'rtk') {
+            Write-Host 'RTK appears to be installed.'
+            return
+        }
+        Write-Warning 'A command named rtk exists, but it does not behave like rtk-ai/rtk.'
+    }
+    Write-Warning 'This downloads the current rtk-ai/rtk Windows release from GitHub and installs rtk.exe to ~/.local/bin.'
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/rtk-ai/rtk/releases/latest'
+    $asset = $release.assets | Where-Object { $_.name -eq 'rtk-x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
+    if (-not $asset) {
+        throw 'Could not find rtk-x86_64-pc-windows-msvc.zip in the latest rtk-ai/rtk release.'
+    }
+
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('rtk-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+    $zipPath = Join-Path $tempDir 'rtk.zip'
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $tempDir -Force
+    $rtkExe = Get-ChildItem -LiteralPath $tempDir -Recurse -Filter 'rtk.exe' | Select-Object -First 1
+    if (-not $rtkExe) {
+        throw 'Downloaded RTK archive did not contain rtk.exe.'
+    }
+
+    $binDir = Join-Path $HOME '.local\bin'
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    $targetRtk = Join-Path $binDir 'rtk.exe'
+    $backup = Backup-Path $targetRtk
+    if ($backup) { Write-Host "Backed up $targetRtk -> $backup" }
+    Copy-Item -LiteralPath $rtkExe.FullName -Destination $targetRtk -Force
+    Add-SessionPath $binDir
+
+    if (-not (Test-RtkCommand $targetRtk)) {
+        throw 'Installed rtk.exe, but it was not recognized as rtk-ai/rtk.'
+    }
+}
+
+function Write-PowerShellProfiles {
+    param([bool]$IncludeUnixAliases = $true)
+
+    $profileBlockPath = Join-Path $ScriptRoot 'profiles\Microsoft.PowerShell_profile.block.ps1'
+    if (-not (Test-Path -LiteralPath $profileBlockPath)) { throw "Missing profile block: $profileBlockPath" }
+    $profileBlock = (Get-Content -LiteralPath $profileBlockPath -Raw).TrimEnd()
+    $aliasBlock = ''
+    if ($IncludeUnixAliases) {
+        $aliasBlockPath = Join-Path $ScriptRoot 'profiles\Microsoft.PowerShell_profile.aliases.ps1'
+        if (-not (Test-Path -LiteralPath $aliasBlockPath)) { throw "Missing profile alias block: $aliasBlockPath" }
+        $aliasBlock = (Get-Content -LiteralPath $aliasBlockPath -Raw).TrimEnd()
+    }
+
+    $profiles = @(
+        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell\Microsoft.PowerShell_profile.ps1'),
+        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Microsoft.PowerShell_profile.ps1')
+    )
+
+    foreach ($profilePath in $profiles) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $profilePath) | Out-Null
+        $content = if (Test-Path -LiteralPath $profilePath) { Get-Content -LiteralPath $profilePath -Raw } else { '' }
+        $backup = Backup-Path $profilePath
+        if ($backup) { Write-Host "Backed up $profilePath -> $backup" }
+        $content = [regex]::Replace($content, '(?s)\r?\n?# BEGIN (Codex CLI|Coding Agents) ergonomics.*?# END (Codex CLI|Coding Agents) ergonomics\r?\n?', "`n")
+        $content = [regex]::Replace($content, '(?s)\r?\n?# BEGIN Coding Agents Unix aliases.*?# END Coding Agents Unix aliases\r?\n?', "`n")
+        $content = $content.TrimEnd()
+        $blocks = @($profileBlock)
+        if ($aliasBlock) { $blocks += $aliasBlock }
+        $newBlock = $blocks -join "`n`n"
+        $newContent = if ($content) { $content + "`n`n" + $newBlock + "`n" } else { $newBlock + "`n" }
+        Set-TextFileLf -Path $profilePath -Text $newContent
+        Write-Host "Wrote $profilePath"
+    }
+}
+
+function Initialize-SubAgents {
+    $agentsDir = Join-Path $HOME '.claude\agents'
+    $subagents = @('reviewer', 'tester', 'committer')
+    foreach ($name in $subagents) {
+        $dir = Join-Path $agentsDir $name
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $mdPath = Join-Path $dir 'CLAUDE.md'
+        if (-not (Test-Path -LiteralPath $mdPath)) {
+            Set-TextFileLf -Path $mdPath -Text "# $name subagent`n`nScoped role: $name. Replace this with task-specific instructions.`n"
+            Write-Host "Created $mdPath"
+        }
+    }
+    Write-Host "Sub-agents directory initialized at $agentsDir"
+}
+
+function Initialize-CustomCommands {
+    $commandsDir = Join-Path $HOME '.claude\commands'
+    New-Item -ItemType Directory -Force -Path $commandsDir | Out-Null
+
+    $commands = @{
+        'review.md' = @"
+# Code Review
+
+Review the changed files in the current working tree. Report findings ordered by severity (critical, warning, info). Include file path and line number for each finding. If no issues are found, say so and note any remaining test gaps or residual risk.
+"@
+        'commit.md' = @"
+# Generate Commit Message
+
+Generate a conventional commit message for the currently staged changes. Format: `<type>(<scope>): <subject>`. Types: feat, fix, refactor, chore, docs, test, style. Keep the subject under 72 characters. Do not include a body unless the change is complex.
+"@
+        'changelog.md' = @"
+# Generate Changelog
+
+Summarize all commits since the last git tag into a changelog. Group by: Added, Changed, Fixed, Removed. Use plain language. Skip merge commits and chore/style-only commits.
+"@
+    }
+
+    foreach ($name in $commands.Keys) {
+        $path = Join-Path $commandsDir $name
+        if (-not (Test-Path -LiteralPath $path)) {
+            Set-TextFileLf -Path $path -Text $commands[$name]
+            Write-Host "Created $path"
+        }
+    }
+    Write-Host "Custom commands initialized at $commandsDir"
+}
+
+function Initialize-McpConfig {
+    $configPath = Join-Path $HOME '.claude\claude_desktop_config.json'
+    if (Test-Path -LiteralPath $configPath) {
+        Write-Host "MCP 配置文件已存在：$configPath，跳过。"
+        return
+    }
+    $config = @{
+        mcpServers = @{
+            deepwiki = @{
+                command = 'npx'
+                args    = @('-y', '@modelcontextprotocol/server-deepwiki')
+            }
+            context7 = @{
+                command = 'npx'
+                args    = @('-y', '@upstash/context7-mcp')
+                env     = @{ CONTEXT7_API_KEY = '在此填入你的 API key' }
+            }
+            serena = @{
+                command = 'uvx'
+                args    = @(
+                    '--from', 'git+https://github.com/oraios/serena',
+                    'serena-mcp-server',
+                    '--context', 'ide-assistant'
+                )
+            }
+            zen = @{
+                command = 'npx'
+                args    = @('-y', 'zen-mcp-server')
+            }
+        }
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $configPath) | Out-Null
+    $config | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configPath -Encoding UTF8
+    Write-Host ""
+    Write-Host "MCP 配置已写入 $configPath"
+    Write-Host "后续操作："
+    Write-Host "  1. context7 API key（免费）：https://context7.com/dashboard"
+    Write-Host "     将 key 填入配置文件的 CONTEXT7_API_KEY 字段"
+    Write-Host "  2. serena 按项目使用，在项目根目录的 .claude/settings.json 中单独配置"
+    Write-Host "  3. deepwiki / zen 开箱即用，无需额外配置"
+    Write-Host ""
+}
+
+function Initialize-GitDefaults {
+    if (-not (Test-Command git)) {
+        Write-Warning 'git not found, skipping git defaults.'
+        return
+    }
+    if (Test-Command delta) {
+        git config --global core.pager delta
+        git config --global delta.navigate true
+        git config --global delta.side-by-side false
+        Write-Host 'Set delta as git pager.'
+    }
+    git config --global rerere.enabled true
+    Write-Host 'Git defaults configured.'
+}
+
+function Initialize-ZoxideProfile {
+    $profilePaths = @(
+        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Microsoft.PowerShell_profile.ps1')
+    )
+    foreach ($p in $profilePaths) {
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $content = Get-Content -LiteralPath $p -Raw
+        if ($content -notmatch 'zoxide init') {
+            Add-Content -LiteralPath $p -Value "`nInvoke-Expression (& { (zoxide init powershell | Out-String) })`n"
+            Write-Host "Added zoxide init to $p"
+        }
+    }
+}
+
+
+Write-Host 'Coding Agents Windows Setup'
+Enable-UserPowerShellScripts
+
+if (-not $SkipTools) {
+    Ensure-PowerShell7Default
+}
+
+$targetAgent = Select-AgentTarget
+$SetupState.Agent = $targetAgent
+
+if ($targetAgent -ne 'None') {
+    Add-SelectedFeature 'agent-rules'
+    Write-AgentRules -Target $targetAgent
+}
+
+if (-not $SkipTools) {
+    if (Confirm-Step 'Ensure Git is installed?' $true) {
+        Add-SelectedCommand 'git'
+        Install-WinGetPackage -Id 'Git.Git' -Command 'git' -DisplayName 'Git'
+    }
+
+    if (Confirm-Step 'Install GitHub CLI (gh)? Useful for authenticated GitHub workflows.' $false) {
+        Add-SelectedCommand 'gh'
+        Install-WinGetPackage -Id 'GitHub.cli' -Command 'gh' -DisplayName 'GitHub CLI'
+    }
+
+    if (Confirm-Step 'Ensure uv is installed?' $true) {
+        Add-SelectedCommand @('uv', 'uvx')
+        Install-WinGetPackage -Id 'astral-sh.uv' -Command 'uv' -DisplayName 'uv'
+    }
+
+    if (Confirm-Step 'Ensure Bun is installed?' $true) {
+        Add-SelectedCommand @('bun', 'bunx')
+        Install-WinGetPackage -Id 'Oven-sh.Bun' -Command 'bun' -DisplayName 'Bun'
+    }
+
+    Add-SessionPath (Join-Path $HOME 'AppData\Local\Microsoft\WinGet\Links')
+    Add-SessionPath (Join-Path $HOME '.bun\bin')
+    Add-SessionPath (Join-Path $HOME 'scoop\shims')
+    Add-SessionPath 'C:\Program Files\bottom\bin'
+
+    if (Confirm-Step 'Install Codex CLI with bun if missing?' ($targetAgent -eq 'Codex' -or $targetAgent -eq 'Both')) {
+        Add-SelectedCommand 'codex'
+        Install-BunGlobal -Package '@openai/codex' -Command 'codex' -DisplayName 'Codex CLI'
+    }
+
+    if (Confirm-Step 'Install cross-platform trash CLI with bun if missing?' $true) {
+        Add-SelectedCommand 'trash'
+        Install-BunGlobal -Package 'trash-cli' -Command 'trash' -DisplayName 'trash-cli'
+    }
+
+    if (Confirm-Step 'Install RTK output-compaction CLI if missing?' $true) {
+        Add-SelectedCommand 'rtk'
+        Install-Rtk
+    }
+
+    if (Confirm-Step 'Install modern CLI tools (eza, zoxide, bat, rg, fd, fzf, jq, dust, duf, procs, bottom, delta)?' $true) {
+        Add-SelectedCommand @('eza', 'zoxide', 'bat', 'rg', 'fd', 'fzf', 'jq', 'dust', 'duf', 'procs', 'btm', 'delta')
+        $modernPackages = @(
+            @{ Id = 'eza-community.eza'; Command = 'eza'; DisplayName = 'eza' },
+            @{ Id = 'ajeetdsouza.zoxide'; Command = 'zoxide'; DisplayName = 'zoxide' },
+            @{ Id = 'sharkdp.bat'; Command = 'bat'; DisplayName = 'bat' },
+            @{ Id = 'BurntSushi.ripgrep.MSVC'; Command = 'rg'; DisplayName = 'ripgrep' },
+            @{ Id = 'sharkdp.fd'; Command = 'fd'; DisplayName = 'fd' },
+            @{ Id = 'junegunn.fzf'; Command = 'fzf'; DisplayName = 'fzf' },
+            @{ Id = 'jqlang.jq'; Command = 'jq'; DisplayName = 'jq' },
+            @{ Id = 'bootandy.dust'; Command = 'dust'; DisplayName = 'dust' },
+            @{ Id = 'muesli.duf'; Command = 'duf'; DisplayName = 'duf' },
+            @{ Id = 'dalance.procs'; Command = 'procs'; DisplayName = 'procs' },
+            @{ Id = 'Clement.bottom'; Command = 'btm'; DisplayName = 'bottom' },
+            @{ Id = 'dandavison.delta'; Command = 'delta'; DisplayName = 'delta' }
+        )
+        foreach ($pkg in $modernPackages) {
+            Install-WinGetPackage -Id $pkg.Id -Command $pkg.Command -DisplayName $pkg.DisplayName
+        }
+    }
+
+    if (Confirm-Step 'Normalize Agent Skills layout (.agents as user skill store, .claude skills link, .codex skills directory)?' ($targetAgent -eq 'Claude' -or $targetAgent -eq 'Both')) {
+        Add-SelectedFeature 'skills-layout'
+        Configure-SkillsLayout
+    }
+
+    if (Confirm-Step 'Install default Agent Skills (writing-style, impeccable)?' $true) {
+        Add-SelectedFeature 'default-skills'
+        Install-DefaultSkills
+    }
+}
+
+if (-not $SkipProfile -and (Confirm-Step 'Write PowerShell aliases/functions profile block?' $true)) {
+    $SetupState.ProfileSelected = $true
+    $includeUnixAliases = Confirm-Step 'Enable recommended Unix-style PowerShell aliases, including safe rm-to-trash shadowing?' $true
+    $SetupState.UnixAliasesSelected = $includeUnixAliases
+    if ($includeUnixAliases) {
+        Add-SelectedFeature 'windows-unix-aliases'
+    }
+    Write-PowerShellProfiles -IncludeUnixAliases $includeUnixAliases
+    if ($includeUnixAliases -and (Test-Command zoxide)) { Initialize-ZoxideProfile }
+}
+
+
+    if (Confirm-Step 'Initialize sub-agents directory (~/.claude/agents/)?' $true) {
+        Add-SelectedFeature 'sub-agents'
+        Initialize-SubAgents
+    }
+
+    if (Confirm-Step 'Initialize custom commands (~/.claude/commands/: review, commit, changelog)?' $true) {
+        Add-SelectedFeature 'custom-commands'
+        Initialize-CustomCommands
+    }
+
+    if (Confirm-Step 'Write MCP server config (~/.claude/claude_desktop_config.json)?' $true) {
+        Add-SelectedFeature 'mcp-config'
+        Initialize-McpConfig
+    }
+
+    if (Confirm-Step 'Configure git defaults (delta pager, rerere)?' $true) {
+        Add-SelectedFeature 'git-defaults'
+        Initialize-GitDefaults
+    }
+
+
+Write-SetupState
+Write-Host 'Coding Agents Windows Setup complete. Open a new PowerShell session to use updated aliases and PATH.'
