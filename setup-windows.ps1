@@ -394,10 +394,20 @@ function Install-DefaultSkills {
     }
 
     Write-Warning 'This downloads and installs Agent Skills from GitHub repositories. Review the repository URLs before continuing on untrusted networks.'
-    
-    
-}
 
+    $defaultSkills = @('writing-style', 'impeccable')
+    foreach ($skill in $defaultSkills) {
+        Write-Host "Installing Agent Skill: $skill"
+        try {
+            bunx skills install $skill
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Failed to install skill '$skill' (exit $LASTEXITCODE). Install it manually with: bunx skills install $skill"
+            }
+        } catch {
+            Write-Warning "Could not install skill '$skill': $($_.Exception.Message). Install it manually with: bunx skills install $skill"
+        }
+    }
+}
 
 
 function Install-Rtk {
@@ -692,27 +702,27 @@ if (-not $SkipProfile -and (Confirm-Step 'Write PowerShell aliases/functions pro
     if ($includeUnixAliases -and (Test-Command zoxide)) { Initialize-ZoxideProfile }
 }
 
+# The following steps configure agent files (not tool installs), so they run
+# regardless of -SkipTools.
+if (Confirm-Step 'Initialize sub-agents directory (~/.claude/agents/)?' $true) {
+    Add-SelectedFeature 'sub-agents'
+    Initialize-SubAgents
+}
 
-    if (Confirm-Step 'Initialize sub-agents directory (~/.claude/agents/)?' $true) {
-        Add-SelectedFeature 'sub-agents'
-        Initialize-SubAgents
-    }
+if (Confirm-Step 'Initialize custom commands (~/.claude/commands/: review, commit, changelog)?' $true) {
+    Add-SelectedFeature 'custom-commands'
+    Initialize-CustomCommands
+}
 
-    if (Confirm-Step 'Initialize custom commands (~/.claude/commands/: review, commit, changelog)?' $true) {
-        Add-SelectedFeature 'custom-commands'
-        Initialize-CustomCommands
-    }
+if (Confirm-Step 'Write MCP server config (~/.claude/claude_desktop_config.json)?' $true) {
+    Add-SelectedFeature 'mcp-config'
+    Initialize-McpConfig
+}
 
-    if (Confirm-Step 'Write MCP server config (~/.claude/claude_desktop_config.json)?' $true) {
-        Add-SelectedFeature 'mcp-config'
-        Initialize-McpConfig
-    }
-
-    if (Confirm-Step 'Configure git defaults (delta pager, rerere)?' $true) {
-        Add-SelectedFeature 'git-defaults'
-        Initialize-GitDefaults
-    }
-
+if (Confirm-Step 'Configure git defaults (delta pager, rerere)?' $true) {
+    Add-SelectedFeature 'git-defaults'
+    Initialize-GitDefaults
+}
 
 Write-SetupState
 Write-Host 'Coding Agents Windows Setup complete. Open a new PowerShell session to use updated aliases and PATH.'

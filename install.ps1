@@ -79,7 +79,14 @@ if ([string]::IsNullOrWhiteSpace($Ref)) {
     $runs = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/actions/workflows/smoke.yml/runs?status=success&event=push&per_page=50"
     $run = @($runs.workflow_runs | Where-Object { $_.head_branch -like 'ci-*' -and $_.head_sha } | Select-Object -First 1)
     if (-not $run) {
-        throw "Could not determine latest successful ci-* tag for $Repo. Set -Ref and -RefKind explicitly."
+        throw @"
+Could not find a successful CI-verified commit (ci-* branch) for $Repo.
+This can happen if the repository uses a different CI naming convention or has no passing smoke runs yet.
+Specify a ref explicitly, for example:
+  -Ref main         -RefKind branch
+  -Ref v1.2.3       -RefKind tag
+  -Ref <commit-sha> -RefKind sha
+"@
     }
     $ciTag = $run[0].head_branch
     $Ref = $run[0].head_sha
