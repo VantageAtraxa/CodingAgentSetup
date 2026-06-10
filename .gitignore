@@ -1,3 +1,6 @@
 .coding-agents-backup-*/
 *.bak-*
 *.tmp
+
+# Serena MCP tooling (session-generated)
+.serena/
