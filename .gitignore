@@ -4,3 +4,6 @@
 
 # Serena MCP tooling (session-generated)
 .serena/
+
+# Skill-usage log produced by the PreToolUse hook
+.claude/skill-usage.log
